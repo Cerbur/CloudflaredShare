@@ -8,6 +8,7 @@ DIR="${1:-$(pwd)}"
 
 PYTHON_PID=""
 CLOUDFLARED_PID=""
+WATCHER_PID=""
 LOG_FILE="$(mktemp -t cloudflared-tunnel.XXXXXX.log)"
 
 URL=""
@@ -27,7 +28,7 @@ write_url_file() {
   mv "${tmp_file}" "${URL_FILE}"
 }
 
-refresh_url() {
+extract_latest_url() {
   local latest_url
 
   latest_url="$(
@@ -35,40 +36,92 @@ refresh_url() {
       | tail -n 1 || true
   )"
 
-  if [[ -n "${latest_url}" && "${latest_url}" != "${URL}" ]]; then
-    URL="${latest_url}"
-    write_url_file "${URL}"
+  printf "%s" "${latest_url}"
+}
+
+read_current_url() {
+  if [[ -z "${URL_FILE}" || ! -f "${URL_FILE}" ]]; then
+    return 0
   fi
+
+  head -n 1 "${URL_FILE}"
+}
+
+notify_weixin_async() {
+  local url="$1"
+  local message
+  local prompt
+
+  message="$(
+    printf "共享目录：%s\n链接发现变更：%s\n" "${SHARE_DIR}" "${url}"
+  )"
+
+  prompt="$(
+    printf "请通过已配置的 Weixin 渠道发送以下原文消息给默认/home 用户，不要改写内容：\n\n%s" "${message}"
+  )"
+
+  (
+    if ! command -v hermes >/dev/null 2>&1; then
+      echo "Hermes 微信通知失败：未找到 hermes 命令" >&2
+      exit 0
+    fi
+
+    hermes chat -Q --source tool --max-turns 8 -q "${prompt}" >/dev/null || {
+      status=$?
+      echo "Hermes 微信通知失败：${status}" >&2
+    }
+  ) &
+}
+
+watch_url_changes() {
+  local latest_url
+  local current_url=""
+
+  while [[ -n "${CLOUDFLARED_PID}" ]] && kill -0 "${CLOUDFLARED_PID}" 2>/dev/null; do
+    latest_url="$(extract_latest_url)"
+
+    if [[ -n "${latest_url}" && "${latest_url}" != "${current_url}" ]]; then
+      current_url="${latest_url}"
+      write_url_file "${current_url}"
+      notify_weixin_async "${current_url}"
+    fi
+
+    sleep 2
+  done
 }
 
 copy_url() {
-  refresh_url
+  local url
 
-  if [[ -z "${URL}" ]]; then
+  url="$(read_current_url)"
+
+  if [[ -z "${url}" ]]; then
     echo "当前还没有可复制的 URL"
     return 1
   fi
 
   if command -v pbcopy >/dev/null 2>&1; then
-    printf "%s" "${URL}" | pbcopy
-    echo "已复制最新 URL 到剪贴板：${URL}"
+    printf "%s" "${url}" | pbcopy
+    echo "已复制最新 URL 到剪贴板：${url}"
   elif command -v wl-copy >/dev/null 2>&1; then
-    printf "%s" "${URL}" | wl-copy
-    echo "已复制最新 URL 到剪贴板：${URL}"
+    printf "%s" "${url}" | wl-copy
+    echo "已复制最新 URL 到剪贴板：${url}"
   elif command -v xclip >/dev/null 2>&1; then
-    printf "%s" "${URL}" | xclip -selection clipboard
-    echo "已复制最新 URL 到剪贴板：${URL}"
+    printf "%s" "${url}" | xclip -selection clipboard
+    echo "已复制最新 URL 到剪贴板：${url}"
   else
     echo "未找到剪贴板工具，最新 URL："
-    echo "${URL}"
+    echo "${url}"
   fi
 }
 
 print_url() {
-  refresh_url
+  local url
 
-  if [[ -n "${URL}" ]]; then
-    echo "${URL}"
+  url="$(read_current_url)"
+
+  if [[ -n "${url}" ]]; then
+    echo "${url}"
   else
     echo "当前还没有 URL"
   fi
@@ -77,6 +130,11 @@ print_url() {
 cleanup() {
   echo
   echo "正在关闭服务..."
+
+  if [[ -n "${WATCHER_PID}" ]] && kill -0 "${WATCHER_PID}" 2>/dev/null; then
+    kill "${WATCHER_PID}" 2>/dev/null || true
+    wait "${WATCHER_PID}" 2>/dev/null || true
+  fi
 
   if [[ -n "${CLOUDFLARED_PID}" ]] && kill -0 "${CLOUDFLARED_PID}" 2>/dev/null; then
     kill "${CLOUDFLARED_PID}" 2>/dev/null || true
@@ -121,6 +179,7 @@ cd "${DIR}"
 
 SHARE_DIR="$(pwd)"
 URL_FILE="${SHARE_DIR}/.cloudflared-url"
+rm -f "${URL_FILE}"
 
 echo "共享目录：${SHARE_DIR}"
 echo "URL 文件：${URL_FILE}"
@@ -144,8 +203,11 @@ echo
 cloudflared tunnel --url "http://localhost:${PORT}" >"${LOG_FILE}" 2>&1 &
 CLOUDFLARED_PID="$!"
 
+watch_url_changes &
+WATCHER_PID="$!"
+
 for i in {1..30}; do
-  refresh_url
+  URL="$(read_current_url)"
 
   if [[ -n "${URL}" ]]; then
     echo "========================================"
